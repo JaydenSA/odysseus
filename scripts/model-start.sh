@@ -64,7 +64,7 @@ echo "Starting Qwen3 using the CUDA-enabled llama-server..."
 nohup "$MODEL_BIN" \
     -m "$MODEL_FILE" \
     -ngl 99 \
-    -c 8192 \
+    -c 16384 \
     --host "$MODEL_HOST" \
     --port "$MODEL_PORT" \
     >> "$LOG_FILE" 2>&1 </dev/null &

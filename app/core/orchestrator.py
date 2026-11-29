@@ -268,7 +268,12 @@ class Orchestrator:
 
             raise
 
-        except Exception as error:
+        except Exception as raw_error:
+            error = (
+                f"{type(raw_error).__name__}: "
+                f"{str(raw_error).strip() or repr(raw_error)}"
+            )
+            logger.error("Task %s failed: %s", task_id, error, exc_info=True)
             async with lock:
                 current_task = await self.task_manager.get_task(
                     task_id
