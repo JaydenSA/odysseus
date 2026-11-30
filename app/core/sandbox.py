@@ -38,6 +38,11 @@ class DockerSandbox:
         self.enabled = os.getenv(
             "ODYSSEUS_SANDBOX_ENABLED", "false"
         ).lower() in {"1", "true", "yes"}
+        # Network policy: containers have NO network unless an install step is
+        # explicitly allowed. Installs always run with package scripts disabled.
+        self.allow_install = os.getenv(
+            "ODYSSEUS_SANDBOX_ALLOW_INSTALL", "false"
+        ).lower() in {"1", "true", "yes"}
 
     def available(self, runtime: str = "python") -> bool:
         """Verify execution is enabled, Docker is running and image is cached."""
@@ -76,8 +81,26 @@ class DockerSandbox:
         project_root: str | Path,
         argv: list[str],
         runtime: str = "python",
+        network: bool = False,
+        env: dict[str, str] | None = None,
     ) -> dict:
-        """Run a command in an isolated, network-disabled container."""
+        """Run a command in an isolated container.
+
+        The network is disabled unless ``network=True``, which is only honoured
+        when ODYSSEUS_SANDBOX_ALLOW_INSTALL is enabled.
+        """
+        if network and not self.allow_install:
+            raise PermissionError(
+                "Network access inside the sandbox is disabled. Set "
+                "ODYSSEUS_SANDBOX_ALLOW_INSTALL=true to allow dependency installs."
+            )
+        env = env or {}
+        if any(
+            not isinstance(k, str) or not isinstance(v, str)
+            or not k.replace("_", "").isalnum() or "\x00" in v
+            for k, v in env.items()
+        ):
+            raise ValueError("Invalid sandbox environment variables.")
         if runtime not in self.images:
             raise ValueError(f"Unsupported sandbox runtime: {runtime}")
 
@@ -118,7 +141,7 @@ class DockerSandbox:
             container_name,
             "--pull=never",
             "--network",
-            "none",
+            "bridge" if network else "none",
             "--memory",
             self.memory,
             "--cpus",
@@ -138,6 +161,11 @@ class DockerSandbox:
             f"type=bind,src={root},dst=/workspace",
             "--workdir",
             "/workspace",
+            *[
+                item
+                for key, value in sorted(env.items())
+                for item in ("--env", f"{key}={value}")
+            ],
             self.images[runtime],
             *argv,
         ]
@@ -197,4 +225,5 @@ class DockerSandbox:
             "isolated": True,
             "runtime": runtime,
             "image": self.images[runtime],
+            "network": network,
         }

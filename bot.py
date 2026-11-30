@@ -1,3 +1,4 @@
+import asyncio
 import os
 from uuid import uuid4
 
@@ -14,7 +15,12 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_BOT_TOKEN")
 
 ODYSSEUS_API = "http://127.0.0.1:8000/api"
+_ADMIN_TOKEN = os.getenv("ODYSSEUS_ADMIN_TOKEN", "").strip()
+API_HEADERS = {"Authorization": f"Bearer {_ADMIN_TOKEN}"} if _ADMIN_TOKEN else {}
 ODYSSEUS_HEALTH = "http://127.0.0.1:8000"
+# Specialist and Developer task commands are switched off unless this is set.
+TASKS_ENABLED = os.getenv("ODYSSEUS_ENABLE_TASKS", "false").strip().lower() in {"1", "true", "yes"}
+TASK_COMMANDS = {"!ask", "!review-all", "!dev", "!tasks", "!task", "!review", "!retry", "!approve", "!reject"}
 
 SPECIALIST_AGENTS = {
     "researcher": "Researcher",
@@ -51,6 +57,48 @@ async def send_long_message(channel, content):
         )
 
 
+TERMINAL_TASK_STATUSES = {"completed", "needs_fix", "failed", "cancelled"}
+_task_watchers = set()  # keep references so watcher tasks are not garbage collected
+
+
+def format_task_outcome(task):
+    """Short Discord summary of a finished task: status plus the verification report."""
+    result = task.get("result") or ""
+    marker = result.find("ODYSSEUS VERIFICATION REPORT")
+    detail = result[marker:] if marker >= 0 else result[-1500:]
+    note = {
+        "completed": "Finished. Review with `!review {id}`.",
+        "needs_fix": "Checks still fail after repair rounds. Use `!retry {id}` to keep working on it.",
+        "failed": "Execution failed. Use `!retry {id}` to try again.",
+        "cancelled": "Cancelled.",
+    }.get(task.get("status"), "").format(id=task.get("id", ""))
+    return f"Task `{task.get('id', '')[:8]}` **{task.get('status')}**. {note}\n```\n{detail[:1500]}\n```"
+
+
+async def watch_task(channel, task_id, interval=20, max_wait=4 * 3600):
+    """Poll a task until it reaches a terminal status, then post the outcome once."""
+    timeout = aiohttp.ClientTimeout(total=30)
+    waited = 0
+    async with aiohttp.ClientSession(timeout=timeout, headers=API_HEADERS) as session:
+        while waited < max_wait:
+            await asyncio.sleep(interval)
+            waited += interval
+            try:
+                task = await get_api_json(session, f"{ODYSSEUS_API}/tasks/{task_id}")
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                continue  # backend restart or slow response; keep waiting
+            if task and task.get("status") in TERMINAL_TASK_STATUSES:
+                await send_long_message(channel, format_task_outcome(task))
+                return
+    await channel.send(f"Stopped watching task `{task_id[:8]}`; check it with `!task {task_id}`.")
+
+
+def start_task_watcher(channel, task_id):
+    watcher = asyncio.create_task(watch_task(channel, task_id))
+    _task_watchers.add(watcher)
+    watcher.add_done_callback(_task_watchers.discard)
+
+
 async def get_api_json(session, url):
     async with session.get(url) as response:
         if response.status != 200:
@@ -61,7 +109,7 @@ async def get_api_json(session, url):
 
 async def handle_help(message):
     help_text = """
-**ODYSSEUS — Jarvis Commands**
+**ODYSSEUS — Atlas Commands**
 
 **General**
 `!help` — Show available commands.
@@ -70,22 +118,25 @@ async def handle_help(message):
 `!reset` — Clear your current conversation.
 `!status` — Check ODYSSEUS and model availability.
 
+You can also send a normal message to chat with Atlas.
+"""
+    if TASKS_ENABLED:
+        help_text += """
 **Specialists**
 `!ask QA Engineer <question>` — Ask the QA Engineer.
 `!ask Researcher <question>` — Ask the Researcher.
 `!ask Project Manager <question>` — Ask the Project Manager.
 `!ask Security Reviewer <question>` — Ask the Security Reviewer.
-`!review-all <question>` — Run all four specialist reviews and get Jarvis's synthesis.
+`!review-all <question>` — Run all four specialist reviews and get a synthesis.
 
 **Development**
 `!dev <task>` — Create a Developer task.
 `!tasks` — List recent tasks.
 `!task <id>` — Show task details.
+`!retry <id>` — Keep working on a failed or needs_fix task in its worktree.
 `!review <id>` — Show a task diff awaiting review.
 `!approve <id>` — Approve and integrate a task (approver allowlist required).
 `!reject <id>` — Reject a task but keep its worktree (approver allowlist required).
-
-You can also send a normal message to chat with Jarvis.
 """
 
     await message.channel.send(
@@ -103,7 +154,7 @@ async def handle_new(message, discord_user_id):
     )
 
     await message.channel.send(
-        "Started a new conversation with Jarvis! 🧠\n"
+        "Started a new conversation with Atlas! 🧠\n"
         "Your previous conversation is still saved.",
         allowed_mentions=ALLOWED_MENTIONS,
     )
@@ -126,7 +177,7 @@ async def handle_history(message, discord_user_id):
 
     timeout = aiohttp.ClientTimeout(total=15)
 
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(timeout=timeout, headers=API_HEADERS) as session:
         conversation = await get_api_json(
             session,
             f"{ODYSSEUS_API}/conversations/{conversation_id}",
@@ -145,7 +196,7 @@ async def handle_history(message, discord_user_id):
         return
 
     await message.channel.send(
-        f"**Your Jarvis Conversation**\n"
+        f"**Your Atlas Conversation**\n"
         f"Messages: {conversation['message_count']}\n"
         f"Created: {conversation['created_at']}\n"
         f"Last updated: {conversation['updated_at']}\n"
@@ -170,7 +221,7 @@ async def handle_reset(message, discord_user_id):
 
     timeout = aiohttp.ClientTimeout(total=30)
 
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(timeout=timeout, headers=API_HEADERS) as session:
         async with session.delete(
             f"{ODYSSEUS_API}/conversations/"
             f"{conversation_id}/messages"
@@ -194,7 +245,7 @@ async def handle_reset(message, discord_user_id):
                 )
 
     await message.channel.send(
-        "Your conversation with Jarvis has been reset. 🧹",
+        "Your conversation with Atlas has been reset. 🧹",
         allowed_mentions=ALLOWED_MENTIONS,
     )
 
@@ -202,7 +253,7 @@ async def handle_reset(message, discord_user_id):
 async def handle_status(message):
     timeout = aiohttp.ClientTimeout(total=10)
 
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(timeout=timeout, headers=API_HEADERS) as session:
         backend = None
         model = None
 
@@ -266,7 +317,7 @@ def format_specialist_review(data):
             )
             sections.append(f"Error: {error}")
 
-    sections.append("\n**Jarvis — Synthesis**")
+    sections.append("\n**Synthesis**")
     sections.append(str(synthesis) or "No synthesis returned.")
 
     return "\n".join(sections)
@@ -317,7 +368,7 @@ async def handle_specialist_command(message, content):
         payload["agents"] = selected_agents
 
     async with message.channel.typing():
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=timeout, headers=API_HEADERS) as session:
             async with session.post(
                 f"{ODYSSEUS_API}/agents/review",
                 json=payload,
@@ -346,7 +397,7 @@ async def handle_workflow_command(message, content):
     argument = parts[1].strip() if len(parts) > 1 else ""
     timeout = aiohttp.ClientTimeout(total=45)
 
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(timeout=timeout, headers=API_HEADERS) as session:
 
         if command == "!dev":
             if len(argument) < 5:
@@ -389,7 +440,9 @@ async def handle_workflow_command(message, content):
                     "No default repository is configured; "
                     "this task will be analysis-only."
                 )
+                + " I'll post here when it finishes."
             )
+            start_task_watcher(message.channel, task_id)
             return
 
         if command == "!tasks":
@@ -449,6 +502,23 @@ async def handle_workflow_command(message, content):
                 f"Branch: `{data.get('git_branch')}`\n\n"
                 f"{data['description']}",
             )
+            return
+
+        if command == "!retry":
+            async with session.post(
+                f"{ODYSSEUS_API}/tasks/{argument}/retry"
+            ) as response:
+                data = await response.json()
+                if response.status != 200:
+                    await message.channel.send(
+                        f"Retry failed: {data.get('detail', response.status)}"
+                    )
+                    return
+            await message.channel.send(
+                f"Task `{argument[:8]}` is queued again in its existing worktree. "
+                "I'll post here when it finishes."
+            )
+            start_task_watcher(message.channel, argument)
             return
 
         if command in {"!approve", "!reject"}:
@@ -559,18 +629,26 @@ async def on_message(message):
 
         command_name = command.split(maxsplit=1)[0]
 
+        if command_name in TASK_COMMANDS and not TASKS_ENABLED:
+            await message.channel.send(
+                "That command is switched off. Chat with Atlas by sending a normal "
+                "message; use OpenCode for coding.",
+                allowed_mentions=ALLOWED_MENTIONS,
+            )
+            return
+
         if command_name in {"!ask", "!review-all"}:
             await handle_specialist_command(message, content)
             return
 
         if command_name in {
-            "!dev", "!tasks", "!task", "!review",
+            "!dev", "!tasks", "!task", "!review", "!retry",
             "!approve", "!reject"
         }:
             await handle_workflow_command(message, content)
             return
 
-        # Normal conversation with Jarvis.
+        # Normal conversation with Atlas.
 
         conversation_id = (
             await database.get_discord_conversation_id(
@@ -587,7 +665,7 @@ async def on_message(message):
 
         async with message.channel.typing():
             async with aiohttp.ClientSession(
-                timeout=timeout
+                timeout=timeout, headers=API_HEADERS
             ) as session:
 
                 async with session.post(
@@ -604,7 +682,7 @@ async def on_message(message):
                         )
 
                         await message.channel.send(
-                            "Jarvis is currently unavailable. "
+                            "Atlas is currently unavailable. "
                             "Please try again shortly.",
                             allowed_mentions=ALLOWED_MENTIONS,
                         )
@@ -645,8 +723,8 @@ async def on_message(message):
         )
 
 
-if not TOKEN:
-    raise RuntimeError("DISCORD_BOT_TOKEN missing from .env")
+if __name__ == "__main__":
+    if not TOKEN:
+        raise RuntimeError("DISCORD_BOT_TOKEN missing from .env")
 
-
-client.run(TOKEN)
+    client.run(TOKEN)

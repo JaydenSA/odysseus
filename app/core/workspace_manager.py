@@ -1,4 +1,5 @@
 
+import os
 import re
 from pathlib import Path
 
@@ -220,7 +221,13 @@ class WorkspaceManager:
 
         files = []
 
-        for entry in project_path.rglob("*"):
+        entries = []
+        # Walk with pruning so restricted folders such as node_modules are never entered.
+        for directory, subdirectories, names in os.walk(project_path):
+            subdirectories[:] = [d for d in subdirectories if d not in self.RESTRICTED_NAMES]
+            entries.extend(Path(directory) / name for name in names)
+
+        for entry in entries:
             relative = entry.relative_to(project_path)
 
             try:

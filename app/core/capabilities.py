@@ -16,11 +16,19 @@ from typing import Any
 CAPABILITIES: list[dict[str, str]] = [
     {
         "id": "chat",
-        "name": "Jarvis chat",
+        "name": "Atlas chat",
         "category": "conversation",
         "status": "available",
-        "description": "Chat with Jarvis through the local model endpoint.",
+        "description": "Chat with Atlas, the single general assistant, through the local model endpoint (dashboard and Discord).",
         "limits": "Requires the configured local model server to be running.",
+    },
+    {
+        "id": "document_analysis",
+        "name": "Document analysis in chat",
+        "category": "conversation",
+        "status": "available_with_limits",
+        "description": "Attach text, code, CSV, JSON, Markdown, PDF, Word, Excel or PowerPoint files to a dashboard chat message; extracted text is given to Atlas as data.",
+        "limits": "Scanned PDFs and images have no extractable text (OCR is not implemented). Attachments are cut to fit the model context and the reply says when that happened. Attachment contents are not stored in the conversation history.",
     },
     {
         "id": "conversation_history",
@@ -67,8 +75,8 @@ CAPABILITIES: list[dict[str, str]] = [
         "name": "Software development",
         "category": "development",
         "status": "available_with_limits",
-        "description": "Developer can read and modify files in an assigned Git worktree, inspect changes and prepare task commits.",
-        "limits": "Python syntax compilation is available. Arbitrary test execution is controlled by ODYSSEUS_ALLOW_CODE_EXECUTION and is not isolated from the host OS.",
+        "description": "Developer works in an assigned Git worktree, plans large tasks into steps for small models, passes a static completeness review (framework files, 'use client', imports, declared dependencies, placeholders) before finishing, and ends with an automatically generated verification report.",
+        "limits": "Quality is bounded by the local model. Build/test verification only runs when the Docker sandbox is enabled; otherwise the report states that the app was not built or run.",
     },
     {
         "id": "git_review",
@@ -83,8 +91,8 @@ CAPABILITIES: list[dict[str, str]] = [
         "name": "Project workspaces",
         "category": "development",
         "status": "available_with_limits",
-        "description": "Create, list and inspect independent local project folders.",
-        "limits": "New projects are not automatically connected to Git or provisioned as Developer repositories.",
+        "description": "Create, list and inspect independent local project folders, and register a project as a Developer repository (Git is initialised with an initial commit if needed and the folder is added to a stored allowlist).",
+        "limits": "Registration is explicit (dashboard checkbox or POST /api/projects/{name}/register). A folder inside another repository, or the ODYSSEUS source tree, is refused, and an initial commit containing secret-looking files is refused. Discord !dev still uses ODYSSEUS_DEFAULT_REPOSITORY.",
     },
     {
         "id": "project_templates",
@@ -92,7 +100,7 @@ CAPABILITIES: list[dict[str, str]] = [
         "category": "development",
         "status": "available",
         "description": "Generate starter projects for Empty, Python CLI, Python library, FastAPI, static web, React/Vite, Next.js, Expo, Node.js CLI, Go CLI, Godot 4, .NET console and .NET Web API.",
-        "limits": "Templates create starter files only. They do not install dependencies, execute code or initialise Git.",
+        "limits": "Templates create starter files only. They do not install dependencies or execute code; Git is initialised only when the project is registered for the Developer.",
     },
     {
         "id": "project_memory",
@@ -115,15 +123,15 @@ CAPABILITIES: list[dict[str, str]] = [
         "name": "Web dashboard",
         "category": "interface",
         "status": "available_with_limits",
-        "description": "Use the local browser dashboard for chat, projects, tasks, reviews, memory and system information.",
-        "limits": "The dashboard and API do not currently implement user authentication. Keep them bound to localhost.",
+        "description": "Use the local browser dashboard for Atlas chat, chat history, document attachments, web search and project folders.",
+        "limits": "Protected by a single shared admin token (ODYSSEUS_ADMIN_TOKEN) when one is set; there are no individual user accounts. Keep it bound to localhost unless HTTPS and the token are in place.",
     },
     {
         "id": "discord",
         "name": "Discord interface",
         "category": "interface",
         "status": "available_with_limits",
-        "description": "Use Discord commands for Jarvis conversations, specialist reviews and development task workflows.",
+        "description": "Chat with Atlas from Discord. Specialist reviews and development task commands only work when ODYSSEUS_ENABLE_TASKS=true.",
         "limits": "The bot runs as a separate process. Its configuration does not prove that it is currently connected. Approval commands use an approver ID allowlist; other commands need server/channel access restrictions.",
     },
     {
@@ -146,17 +154,17 @@ CAPABILITIES: list[dict[str, str]] = [
         "id": "automations",
         "name": "Automations",
         "category": "automation",
-        "status": "planned",
-        "description": "Scheduled and event-driven workflows with run history, retries and approval gates are not implemented.",
-        "limits": "Do not claim that ODYSSEUS can schedule or run automations.",
+        "status": "available_with_limits",
+        "description": "Manual, interval, cron, webhook and task-event triggers with run history, retries, pause/resume, duplicate-run protection, approval gates and audit logging.",
+        "limits": "Actions are an allowlist (create_task, summarize_text, record_note); there is no arbitrary shell action. create_task always requires human approval and cannot create worktree-backed tasks. Failure alerts are visible in the API/dashboard audit log, not pushed to Discord or email.",
     },
     {
         "id": "plugins",
         "name": "Plugins and integrations",
         "category": "integrations",
         "status": "planned",
-        "description": "A permissioned plugin runtime and secure GitHub, Gmail or other account connections are not implemented.",
-        "limits": "Do not claim that an external account is connected or that plugin actions are available.",
+        "description": "A plugin registry with validated manifests, user-granted permissions, enable/disable and audit exists, but no plugin runtime, OAuth or account connectors (GitHub, Gmail, calendar) are implemented.",
+        "limits": "Do not claim that an external account is connected or that plugin actions are available. A plugin is only ever 'connected' after a real health check, and nothing performs one yet.",
     },
     {
         "id": "dynamic_delegation",
@@ -168,35 +176,35 @@ CAPABILITIES: list[dict[str, str]] = [
     },
     {
         "id": "model_settings",
-        "name": "Per-agent model selection",
+        "name": "Per-agent model settings",
         "category": "models",
-        "status": "planned",
-        "description": "Agents cannot yet have independently configured model providers, models and inference settings.",
-        "limits": "Agents share one local model client.",
+        "status": "available_with_limits",
+        "description": "Per-agent endpoint, temperature, max tokens and timeout can be set, validated, persisted, audited and reset through the API.",
+        "limits": "Only the llama.cpp provider is supported; endpoints must be loopback/private unless allow-listed. There is no dashboard form yet (API only). The context window is set on the model server.",
     },
     {
         "id": "context_settings",
         "name": "Context usage and controls",
         "category": "models",
-        "status": "planned",
-        "description": "Reliable token-usage reporting and safe context-window changes are not implemented.",
-        "limits": "The context size is currently configured on the model server.",
+        "status": "available_with_limits",
+        "description": "The model server's real context window is reported from llama-server, and the Developer keeps prompts inside a configurable budget (ODYSSEUS_CONTEXT_CHARS) with automatic history compaction.",
+        "limits": "Per-conversation token usage is not tracked in the UI. Changing the context window requires restarting llama-server with a different -c value.",
     },
     {
         "id": "execution_sandbox",
         "name": "Isolated code execution",
         "category": "security",
-        "status": "planned",
-        "description": "A hardened disposable container or VM execution backend with filesystem, network and resource limits is not implemented.",
-        "limits": "A Git worktree is not a security sandbox. Do not treat host-process execution as isolated.",
+        "status": "available_with_limits",
+        "description": "Optional Docker sandbox with no network, read-only root, dropped capabilities, CPU/memory/PID limits and saved output artifacts. Build and test checks run automatically after a Developer task and failures are sent back for repair.",
+        "limits": "Requires Docker and local images, and is off by default. Dependency installs need ODYSSEUS_SANDBOX_ALLOW_INSTALL=true and run with package scripts disabled. Docker is not a VM-grade boundary; review the daemon configuration.",
     },
     {
         "id": "authentication",
         "name": "Dashboard and API authentication",
         "category": "security",
-        "status": "planned",
-        "description": "User authentication, session management and API authorisation are not implemented.",
-        "limits": "Keep the backend and dashboard on localhost. Do not expose them to a network.",
+        "status": "available_with_limits",
+        "description": "A shared admin token (ODYSSEUS_ADMIN_TOKEN) protects every /api route; the server refuses to start on a non-loopback host without one. Webhooks use their own per-automation secrets.",
+        "limits": "Single shared token: there are no individual user accounts, roles or sessions. Use HTTPS (a reverse proxy) before exposing it beyond a trusted network.",
     },
     {
         "id": "secrets_vault",
@@ -218,11 +226,15 @@ CAPABILITIES: list[dict[str, str]] = [
         "id": "web_research",
         "name": "Live web research",
         "category": "research",
-        "status": "unavailable",
-        "description": "Researcher can analyse information supplied to it but has no live web-search tool.",
-        "limits": "Do not claim to have searched the internet or verified current external facts.",
+        "status": "partial",
+        "description": "POST /api/research/search runs a DuckDuckGo HTML search and returns results marked untrusted. In dashboard chat the 'Search web' toggle runs this search for the message and gives the result titles, links and snippets to Atlas.",
+        "limits": "Only result snippets are used; pages are not opened or read. Atlas cannot decide to search by itself. Unless search results were supplied for a message, do not claim to have searched the internet or verified current external facts.",
     },
 ]
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "false").strip().lower() in {"1", "true", "yes"}
 
 
 def build_runtime_snapshot(app_state: Any | None = None) -> dict[str, Any]:
@@ -242,11 +254,16 @@ def build_runtime_snapshot(app_state: Any | None = None) -> dict[str, Any]:
     configured_workers = getattr(worker_manager, "worker_count", None)
     workers_running = bool(getattr(worker_manager, "is_running", False))
 
-    allowed_repositories = [
+    allowed_repositories = {
         item.strip()
         for item in os.getenv("ODYSSEUS_ALLOWED_REPOSITORIES", "").split(os.pathsep)
         if item.strip()
-    ]
+    }
+    registry = getattr(app_state, "repository_registry", None) if app_state else None
+    registered_repositories = set(registry.paths()) if registry is not None else set()
+
+    execution_enabled = _env_flag("ODYSSEUS_ALLOW_CODE_EXECUTION")
+    sandbox_enabled = _env_flag("ODYSSEUS_SANDBOX_ENABLED")
 
     return {
         "registered_agents": registered_agents,
@@ -255,17 +272,30 @@ def build_runtime_snapshot(app_state: Any | None = None) -> dict[str, Any]:
             "running": workers_running,
         },
         "developer_execution": {
-            "enabled": os.getenv("ODYSSEUS_ALLOW_CODE_EXECUTION", "false").lower()
-            in {"1", "true", "yes"},
-            "isolated": False,
+            "enabled": execution_enabled,
+            # Project code only ever runs inside the Docker sandbox; there is no
+            # host fallback. "isolated" reflects configuration, not a live
+            # Docker health check.
+            "isolated": execution_enabled and sandbox_enabled,
+            "host_fallback": False,
+        },
+        "sandbox": {
+            "enabled": sandbox_enabled,
+            "installs_allowed": _env_flag("ODYSSEUS_SANDBOX_ALLOW_INSTALL"),
+            "health_checked": False,
         },
         "discord": {
             "configured": bool(os.getenv("DISCORD_BOT_TOKEN")),
             "connection_state": "unknown; bot runs as a separate process",
         },
-        "repository_allowlist_count": len(allowed_repositories),
+        # Task workers, automations, Developer and specialist commands.
+        "task_engine_enabled": _env_flag("ODYSSEUS_ENABLE_TASKS"),
+        "repository_allowlist_count": len(allowed_repositories | registered_repositories),
+        "registered_project_repositories": len(registered_repositories),
         "model_endpoint_configured": bool(os.getenv("ODYSSEUS_MODEL_URL")),
-        "dashboard_authentication_enabled": False,
+        "dashboard_authentication_enabled": bool(
+            os.getenv("ODYSSEUS_ADMIN_TOKEN", "").strip()
+        ),
     }
 
 

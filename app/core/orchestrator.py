@@ -31,6 +31,7 @@ class Orchestrator:
         self.task_manager = task_manager
         self.request_router = request_router
         self.developer_executor = developer_executor
+        self.automation_manager = None
 
         self.task_queue = TaskQueue(task_manager)
 
@@ -80,6 +81,14 @@ class Orchestrator:
             "message": result["message"],
             "requested_agent": result.get("requested_agent"),
         }
+
+    async def _emit(self, event: str, task, error: str | None = None) -> None:
+        """Notify event-triggered automations; failures never affect the task."""
+        if self.automation_manager is None:
+            return
+        await self.automation_manager.emit(event, {
+            "task_id": task.id, "title": task.title[:200], "error": error,
+        })
 
     async def create_task(
         self,
@@ -197,7 +206,8 @@ class Orchestrator:
                     agent.name.lower() == "developer"
                     and self.developer_executor is not None
                     and current_task.git_worktree_path
-                    and current_task.git_status == "ready"
+                    # "review": a retried task resumes in its existing worktree.
+                    and current_task.git_status in ("ready", "review")
                 ):
                     execution_coroutine = self.developer_executor.execute(
                         current_task,
@@ -224,8 +234,15 @@ class Orchestrator:
                 self.active_executions[task_id] = agent_task
 
             execution_result = await agent_task
+            final_status = "completed"
             if isinstance(execution_result, dict):
+                sandbox = execution_result.get("sandbox") or {}
+                gate = execution_result.get("gate") or {}
+                if sandbox.get("failed") or gate.get("passed") is False:
+                    final_status = "needs_fix"
                 response = execution_result["summary"]
+                if execution_result.get("report"):
+                    response += "\n\n" + execution_result["report"]
                 if execution_result.get("commit"):
                     await self.task_manager.update_git_status(
                         task_id, "review"
@@ -251,11 +268,19 @@ class Orchestrator:
                     result=response,
                 )
 
-                return await self.task_manager.update_status(
+                completed = await self.task_manager.update_status(
                     task_id=task.id,
-                    status="completed",
+                    status=final_status,
                     result=response,
                 )
+                if final_status == "needs_fix":
+                    await self._emit(
+                        "task.failed", completed,
+                        "Verification checks still fail (status needs_fix).",
+                    )
+                else:
+                    await self._emit("task.completed", completed)
+                return completed
 
         except asyncio.CancelledError:
             async with lock:
@@ -306,6 +331,7 @@ class Orchestrator:
                         status="failed",
                         result=f"Task execution failed: {error}",
                     )
+                    await self._emit("task.failed", current_task, str(error))
 
             raise
 

@@ -90,6 +90,23 @@ risk. Do not run ODYSSEUS as root.
 
 Do not commit `.env`. Never paste bot tokens or other secrets into chat.
 
+## New configuration (reliability, sandbox, auth)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ODYSSEUS_ADMIN_TOKEN` | unset | Required for `/api` when binding beyond localhost |
+| `ODYSSEUS_MODEL_TIMEOUT` | 600 | Seconds per model request |
+| `ODYSSEUS_CONTEXT_CHARS` | 24000 | Developer prompt budget (keep below the model context) |
+| `ODYSSEUS_PLANNER` | auto | Split long tasks into steps (`auto`, `always`, `off`) |
+| `ODYSSEUS_STEP_TOOL_STEPS` | 15 | Tool steps per plan step |
+| `ODYSSEUS_GATE_ROUNDS` | 3 | Repair rounds when the completeness review fails |
+| `ODYSSEUS_VERIFY_ROUNDS` | 4 | Repair rounds while build/tests or completeness checks fail (max 10); tasks still failing end as `needs_fix` |
+| `ODYSSEUS_SANDBOX_ALLOW_INSTALL` | false | Allow network for `npm install --ignore-scripts` / `pip --only-binary` |
+| `ODYSSEUS_ALLOWED_MODEL_HOSTS` | unset | Extra hosts allowed as per-agent model endpoints |
+
+New endpoints: `/api/automations*`, `/hooks/<id>`, `/api/settings/agents*`,
+`/api/settings/model`, `/api/plugins*`.
+
 ## Start
 
 Activate the existing virtual environment, install `requirements.txt` if

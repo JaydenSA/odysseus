@@ -22,6 +22,7 @@ TEMPLATES = {
     "python-library": {"name": "Python library", "description": "A packaged Python library with a unit test starter.", "language": "Python", "framework": "Standard library"},
     "react-vite": {"name": "React + Vite", "description": "A React and TypeScript frontend starter.", "language": "TypeScript", "framework": "React, Vite"},
     "nextjs": {"name": "Next.js app", "description": "A Next.js and TypeScript application starter.", "language": "TypeScript", "framework": "Next.js"},
+    "nextjs-tailwind": {"name": "Next.js + Tailwind", "description": "A Next.js App Router, TypeScript and Tailwind CSS v4 starter.", "language": "TypeScript", "framework": "Next.js, Tailwind CSS"},
     "expo-mobile": {"name": "Expo mobile app", "description": "A React Native and Expo mobile application starter.", "language": "TypeScript", "framework": "React Native, Expo"},
     "godot-game": {"name": "Godot game", "description": "A minimal Godot 4 project with a main scene and script.", "language": "GDScript", "framework": "Godot 4"},
     "go-cli": {"name": "Go CLI", "description": "A Go command-line application with a module file.", "language": "Go", "framework": "Go standard library"},
@@ -84,6 +85,14 @@ def _files_for(template: str, project_name: str) -> dict[str, str]:
             "app/layout.tsx": "import type { ReactNode } from 'react';\n\nexport default function RootLayout({ children }: { children: ReactNode }) { return <html lang=\"en\"><body>{children}</body></html>; }\n",
             "app/page.tsx": "export default function Home() { return <main><h1>" + title + "</h1><p>Your Next.js project is ready.</p></main>; }\n",
             "tsconfig.json": json.dumps({"compilerOptions": {"target": "ES2017", "lib": ["dom", "dom.iterable", "esnext"], "allowJs": True, "skipLibCheck": True, "strict": True, "noEmit": True, "esModuleInterop": True, "module": "esnext", "moduleResolution": "bundler", "resolveJsonModule": True, "isolatedModules": True, "jsx": "preserve", "incremental": True, "plugins": [{"name": "next"}]}, "include": ["next-env.d.ts", ".next/types/**/*.ts", "**/*.ts", "**/*.tsx"], "exclude": ["node_modules"]}, indent=2) + "\n",
+        },
+        "nextjs-tailwind": {
+            "package.json": json.dumps({"name": project_name.lower().replace("_", "-"), "version": "0.1.0", "private": True, "scripts": {"dev": "next dev", "build": "next build", "start": "next start"}, "dependencies": {"next": "^15.0.0", "react": "^19.0.0", "react-dom": "^19.0.0"}, "devDependencies": {"typescript": "^5.7.0", "@types/node": "^22.0.0", "@types/react": "^19.0.0", "@types/react-dom": "^19.0.0", "tailwindcss": "^4.0.0", "@tailwindcss/postcss": "^4.0.0"}}, indent=2) + "\n",
+            "postcss.config.mjs": "export default { plugins: { '@tailwindcss/postcss': {} } };\n",
+            "app/globals.css": "@import 'tailwindcss';\n",
+            "app/layout.tsx": "import type { ReactNode } from 'react';\nimport './globals.css';\n\nexport default function RootLayout({ children }: { children: ReactNode }) { return <html lang=\"en\"><body className=\"bg-slate-50 text-slate-900\">{children}</body></html>; }\n",
+            "app/page.tsx": "export default function Home() { return <main className=\"mx-auto max-w-2xl p-8\"><h1 className=\"text-3xl font-bold\">" + title + "</h1><p className=\"mt-2 text-slate-600\">Your Next.js + Tailwind project is ready.</p></main>; }\n",
+            "tsconfig.json": json.dumps({"compilerOptions": {"target": "ES2017", "lib": ["dom", "dom.iterable", "esnext"], "allowJs": True, "skipLibCheck": True, "strict": True, "noEmit": True, "esModuleInterop": True, "module": "esnext", "moduleResolution": "bundler", "resolveJsonModule": True, "isolatedModules": True, "jsx": "preserve", "incremental": True, "plugins": [{"name": "next"}], "paths": {"@/*": ["./*"]}}, "include": ["next-env.d.ts", ".next/types/**/*.ts", "**/*.ts", "**/*.tsx"], "exclude": ["node_modules"]}, indent=2) + "\n",
         },
         "expo-mobile": {
             "package.json": json.dumps({"name": project_name.lower().replace("_", "-"), "version": "1.0.0", "private": True, "main": "expo-router/entry", "scripts": {"start": "expo start", "android": "expo start --android", "ios": "expo start --ios"}, "dependencies": {"expo": "~52.0.0", "expo-router": "~4.0.0", "react": "18.3.1", "react-native": "0.76.0"}, "devDependencies": {"typescript": "~5.3.3"}}, indent=2) + "\n",

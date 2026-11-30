@@ -12,6 +12,7 @@ VALID_STATUSES = {
     "in_progress",
     "completed",
     "failed",
+    "needs_fix",
     "cancelled",
 }
 
@@ -212,9 +213,9 @@ class TaskManager:
 
         task = await self.get_task(task_id)
 
-        if task.status != "failed":
+        if task.status not in ("failed", "needs_fix"):
             raise ValueError(
-                "Only failed tasks can be retried."
+                "Only failed or needs_fix tasks can be retried."
             )
 
         retry_count = await self.get_retry_count(task_id)
@@ -233,7 +234,7 @@ class TaskManager:
             SET status = 'pending',
                 result = NULL
             WHERE id = ?
-            AND status = 'failed'
+            AND status IN ('failed', 'needs_fix')
             """,
             (task_id,),
         )

@@ -18,20 +18,30 @@ class MemoryRequest(BaseModel):
     category: str = Field(default="note", min_length=1, max_length=50)
 
 
-def _allowed_repository(path: str) -> Path:
+def registered_paths(request: Request) -> list[str]:
+    registry = getattr(request.app.state, "repository_registry", None)
+    return registry.paths() if registry is not None else []
+
+
+def _allowed_repository(path: str, registered=()) -> Path:
+    """Accept a repository from ODYSSEUS_ALLOWED_REPOSITORIES or registered projects."""
     requested = Path(path).expanduser().resolve(strict=True)
     allowed_raw = os.getenv("ODYSSEUS_ALLOWED_REPOSITORIES", "")
     allowed = [
         Path(item.strip()).expanduser().resolve()
         for item in allowed_raw.split(os.pathsep)
         if item.strip()
-    ]
+    ] + [Path(item).resolve() for item in registered]
     if not allowed:
         raise PermissionError(
-            "No repositories are allowlisted. Configure ODYSSEUS_ALLOWED_REPOSITORIES."
+            "No repositories are allowlisted. Register a project for the Developer "
+            "(dashboard Projects page) or configure ODYSSEUS_ALLOWED_REPOSITORIES."
         )
     if requested not in allowed:
-        raise PermissionError("Repository is not in ODYSSEUS_ALLOWED_REPOSITORIES.")
+        raise PermissionError(
+            "Repository is not registered for the Developer and not in "
+            "ODYSSEUS_ALLOWED_REPOSITORIES."
+        )
     if not requested.is_dir():
         raise NotADirectoryError("Repository path must be a directory.")
     return requested
@@ -40,7 +50,7 @@ def _allowed_repository(path: str) -> Path:
 @router.post("/tasks/{task_id}/workspace")
 async def create_task_workspace(task_id: str, body: WorkspaceRequest, request: Request):
     try:
-        repository = _allowed_repository(body.repository_path)
+        repository = _allowed_repository(body.repository_path, registered_paths(request))
         worktree_root = os.getenv(
             "ODYSSEUS_WORKTREE_ROOT",
             str(Path.home() / ".odysseus" / "worktrees"),

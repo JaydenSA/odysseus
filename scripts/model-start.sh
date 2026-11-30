@@ -6,7 +6,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 MODEL_BIN="$HOME/llama.cpp-cuda/build-cuda/bin/llama-server"
-MODEL_FILE="$HOME/models/Qwen3-4B-Instruct-Q4_K_M.gguf"
+# Override with ODYSSEUS_MODEL_FILE; the 4B model is the fallback for low VRAM.
+MODEL_FILE="${ODYSSEUS_MODEL_FILE:-$HOME/models/Qwen3.5-9B-Q4_K_M.gguf}"
+MODEL_CONTEXT="${ODYSSEUS_MODEL_CONTEXT:-32768}"  # fits 8 GB with q8 KV cache on Qwen3.5-9B
 
 MODEL_HOST="127.0.0.1"
 MODEL_PORT="8080"
@@ -59,12 +61,16 @@ if [[ -f "$PID_FILE" ]]; then
     rm -f "$PID_FILE"
 fi
 
-echo "Starting Qwen3 using the CUDA-enabled llama-server..."
+echo "Starting $(basename "$MODEL_FILE") using the CUDA-enabled llama-server..."
 
 nohup "$MODEL_BIN" \
     -m "$MODEL_FILE" \
     -ngl 99 \
-    -c 16384 \
+    -c "$MODEL_CONTEXT" \
+    -fa on \
+    -ctk q8_0 \
+    -ctv q8_0 \
+    --reasoning off \
     --host "$MODEL_HOST" \
     --port "$MODEL_PORT" \
     >> "$LOG_FILE" 2>&1 </dev/null &
@@ -74,7 +80,8 @@ echo "$PID" > "$PID_FILE"
 
 echo "Model server launched (PID $PID). Waiting for readiness..."
 
-for ((i=1; i<=60; i++)); do
+# Larger models can take a few minutes to load from disk.
+for ((i=1; i<=240; i++)); do
     if ! kill -0 "$PID" 2>/dev/null; then
         echo "ERROR: Model server exited during startup."
         rm -f "$PID_FILE"
@@ -83,7 +90,7 @@ for ((i=1; i<=60; i++)); do
     fi
 
     if curl -fsS "$MODEL_URL/v1/models" >/dev/null 2>&1; then
-        echo "Qwen3 is ready at $MODEL_URL"
+        echo "$(basename "$MODEL_FILE") is ready at $MODEL_URL"
         echo "GPU layer offloading requested: 99 layers"
         echo "Log file: $LOG_FILE"
         exit 0
@@ -92,6 +99,6 @@ for ((i=1; i<=60; i++)); do
     sleep 1
 done
 
-echo "ERROR: Model server did not become ready within 60 seconds."
+echo "ERROR: Model server did not become ready within 240 seconds."
 echo "Check the log: $LOG_FILE"
 exit 1

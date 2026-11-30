@@ -353,8 +353,10 @@ class TestDeveloperToolbox(unittest.IsolatedAsyncioTestCase):
             calls[1].args,
             (self.root, ["npm", "--ignore-scripts", "run", "test"]),
         )
-        self.assertEqual(calls[0].kwargs, {"runtime": "node"})
-        self.assertEqual(calls[1].kwargs, {"runtime": "node"})
+        for call in calls:
+            self.assertEqual(call.kwargs["runtime"], "node")
+            self.assertEqual(call.kwargs["env"]["HOME"], "/tmp")
+            self.assertNotIn("network", call.kwargs)
         self.assertTrue(build_result["passed"])
         self.assertTrue(test_result["passed"])
         self.assertTrue(build_result["isolated"])

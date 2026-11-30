@@ -56,8 +56,12 @@ async def create_task(
         if body.repository_path:
             if body.assigned_to and body.assigned_to.lower() != "developer":
                 raise ValueError("Git worktree-backed tasks must be assigned to Developer.")
-            from app.api.workflow import _allowed_repository
-            repository = _allowed_repository(body.repository_path)
+            from app.api.workflow import _allowed_repository, registered_paths
+            repository = _allowed_repository(body.repository_path, registered_paths(request))
+            from app.core.stack_guard import check_repository_fit
+            check_repository_fit(
+                repository, f"{body.title}\n{body.description}"
+            )
             result = await orchestrator.create_task(
                 title=body.title,
                 description=body.description,

@@ -23,6 +23,7 @@ from app.core.workspace_manager import WorkspaceManager
 from app.core.project_factory import ProjectFactory
 from app.core.developer_executor import DeveloperExecutor
 from app.core.approval_manager import ApprovalManager
+from app.core.auth import TokenAuthMiddleware, assert_safe_configuration
 from app.core.memory_manager import MemoryManager
 from app.database.database import Database
 from app.models.llama_client import LlamaClient
@@ -33,6 +34,14 @@ from app.api.workflow import router as workflow_router
 from app.api.control_center import router as control_center_router
 from app.api.openai_compat import router as openai_router
 from app.api.research import router as research_router
+from app.api.settings import router as settings_router
+from app.api.automations import router as automations_router, hooks_router
+from app.core.audit import AuditLog
+from app.core.settings_manager import SettingsManager
+from app.core.plugin_manager import PluginManager
+from app.core.project_registry import RepositoryRegistry
+from app.api.plugins import router as plugins_router
+from app.core.automation_manager import AutomationManager
 
 
 MODEL_BASE_URL = os.getenv("ODYSSEUS_MODEL_URL", "http://127.0.0.1:8080").rstrip("/")
@@ -68,6 +77,8 @@ def get_worker_count() -> int:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+
+    assert_safe_configuration()
 
     database = Database()
     await database.initialize()
@@ -138,6 +149,9 @@ async def lifespan(app: FastAPI):
         ).lower() in {"1", "true", "yes"},
         memory_manager=memory_manager,
         database=database,
+        model_client_resolver=lambda: getattr(
+            agent_manager.agents.get("developer"), "model_client", None
+        ),
     )
 
     orchestrator = Orchestrator(
@@ -160,10 +174,37 @@ async def lifespan(app: FastAPI):
         poll_interval=WORKER_POLL_INTERVAL,
     )
 
-    workspace_manager = WorkspaceManager()
+    workspace_manager = WorkspaceManager(
+        os.path.expanduser(os.getenv("ODYSSEUS_WORKSPACE_ROOT", "").strip()) or None
+    )
     project_factory = ProjectFactory(workspace_manager)
 
     app.state.http_session = aiohttp.ClientSession()
+
+    audit_log = AuditLog(database)
+    await audit_log.initialize()
+    automation_manager = AutomationManager(
+        database=database,
+        audit=audit_log,
+        orchestrator=orchestrator,
+        memory_manager=memory_manager,
+        model_client=model_client,
+    )
+    interrupted_runs = await automation_manager.initialize()
+    settings_manager = SettingsManager(
+        database, agent_manager, model_client, audit=audit_log
+    )
+    applied_settings = await settings_manager.initialize()
+    app.state.settings_manager = settings_manager
+    repository_registry = RepositoryRegistry(database, audit=audit_log)
+    registered_repositories = await repository_registry.initialize()
+    app.state.repository_registry = repository_registry
+    plugin_manager = PluginManager(database, audit=audit_log)
+    await plugin_manager.initialize()
+    app.state.plugin_manager = plugin_manager
+    orchestrator.automation_manager = automation_manager
+    app.state.audit_log = audit_log
+    app.state.automation_manager = automation_manager
 
     app.state.database = database
     app.state.model_client = model_client
@@ -192,11 +233,17 @@ async def lifespan(app: FastAPI):
     print("Task Queue: online")
     print("Git Manager: online")
 
-    await worker_manager.start()
-
-    print(
-        f"Worker Manager: online ({worker_count} workers)"
-    )
+    # Off by default: Atlas chat only. The Developer, task workers and
+    # automations stay in the code and start only when explicitly enabled.
+    if os.getenv("ODYSSEUS_ENABLE_TASKS", "false").strip().lower() in {"1", "true", "yes"}:
+        await worker_manager.start()
+        await automation_manager.start()
+        print(
+            f"Automation Engine: online ({interrupted_runs} interrupted run(s) marked failed)"
+        )
+        print(f"Worker Manager: online ({worker_count} workers)")
+    else:
+        print("Task engine: switched off (set ODYSSEUS_ENABLE_TASKS=true to enable)")
 
     print(
         "Workspace Manager: online "
@@ -204,6 +251,7 @@ async def lifespan(app: FastAPI):
     )
 
     print(f"Project Factory: online ({len(ProjectFactory.list_templates())} templates)")
+    print(f"Repository Registry: online ({registered_repositories} registered project repositories)")
 
     print("Task API: online")
     print("Request Routing API: online")
@@ -211,6 +259,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await automation_manager.stop()
         await worker_manager.stop()
 
         await app.state.http_session.close()
@@ -225,6 +274,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(TokenAuthMiddleware)
+
 app.include_router(chat_router, prefix="/api")
 app.include_router(tasks_router, prefix="/api")
 app.include_router(requests_router, prefix="/api")
@@ -232,6 +283,10 @@ app.include_router(workflow_router, prefix="/api")
 app.include_router(control_center_router, prefix="/api")
 app.include_router(openai_router, prefix="/v1")
 app.include_router(research_router, prefix="/api")
+app.include_router(automations_router, prefix="/api")
+app.include_router(settings_router, prefix="/api")
+app.include_router(plugins_router, prefix="/api")
+app.include_router(hooks_router, prefix="/hooks")
 
 
 @app.get("/")

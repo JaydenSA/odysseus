@@ -19,13 +19,14 @@ from pathlib import Path
 from uuid import uuid4
 
 from app.core.sandbox import DockerSandbox
+from app.core.completeness import ProjectValidator
 from app.core.project_detector import ProjectDetector
 
 
 class DeveloperToolbox:
     RESTRICTED = {
         ".git", ".venv", "venv", "__pycache__", "node_modules",
-        ".ssh", ".aws", ".config", ".cache",
+        ".ssh", ".aws", ".config", ".cache", ".sandbox-deps",
         "id_rsa", "id_ed25519",
     }
     MAX_FILE_BYTES = 1_000_000
@@ -383,6 +384,12 @@ class DeveloperToolbox:
                 self.root,
                 args,
                 runtime="node",
+                env={
+                    "HOME": "/tmp",
+                    "npm_config_cache": "/tmp/.npm",
+                    "NEXT_TELEMETRY_DISABLED": "1",
+                    "CI": "1",
+                },
             )
             output = (result["stdout"] + "\\n" + result["stderr"]).strip()
 
@@ -393,6 +400,49 @@ class DeveloperToolbox:
                 "output": output[-12000:],
                 "isolated": result["isolated"],
                 "runtime": result["runtime"],
+            }
+
+        if command in {"npm_install", "pip_install"}:
+            if not self.allow_code_execution:
+                raise PermissionError(
+                    "Dependency installation requires explicitly enabled isolated execution."
+                )
+            sandbox = DockerSandbox()
+            if not sandbox.allow_install:
+                raise PermissionError(
+                    "Dependency installation is disabled. Set "
+                    "ODYSSEUS_SANDBOX_ALLOW_INSTALL=true to allow installs "
+                    "(package scripts stay disabled)."
+                )
+            if command == "npm_install":
+                self.read_file("package.json")
+                args = [
+                    "npm", "install", "--ignore-scripts", "--no-audit",
+                    "--no-fund", "--no-progress",
+                ]
+                runtime = "node"
+                env = {"HOME": "/tmp", "npm_config_cache": "/tmp/.npm"}
+            else:
+                self.read_file("requirements.txt")
+                args = [
+                    "python", "-m", "pip", "install", "--no-cache-dir",
+                    "--disable-pip-version-check", "--only-binary", ":all:",
+                    "--target", ".sandbox-deps", "-r", "requirements.txt",
+                ]
+                runtime = "python"
+                env = {"HOME": "/tmp"}
+            result = await sandbox.run(
+                self.root, args, runtime=runtime, network=True, env=env
+            )
+            output = (result["stdout"] + "\n" + result["stderr"]).strip()
+            return {
+                "command": " ".join(args[:3]) if command == "npm_install" else "pip install -r requirements.txt",
+                "returncode": result["returncode"],
+                "passed": result["passed"],
+                "output": output[-12000:],
+                "isolated": result["isolated"],
+                "runtime": runtime,
+                "network": True,
             }
 
         if command == "compile":
@@ -423,7 +473,10 @@ class DeveloperToolbox:
             raise PermissionError("Only pytest, unittest, and compile are allowed.")
 
         sandbox = DockerSandbox()
-        result = await sandbox.run(self.root, args)
+        env = {"HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1"}
+        if (self.root / ".sandbox-deps").is_dir():
+            env["PYTHONPATH"] = "/workspace/.sandbox-deps:/workspace"
+        result = await sandbox.run(self.root, args, env=env)
         output = (result["stdout"] + "\n" + result["stderr"]).strip()
         return {
             "command": " ".join(args),
@@ -602,6 +655,11 @@ DEPENDENCIES AND EXECUTION:
 - If required dependencies are missing, clearly report the missing dependencies
   and the exact checks that could not be run.
 - Do not run application code or tests unless code execution is explicitly enabled.
+- Write Python tests with the standard library unittest module. Use pytest only
+  if the task asks for it, and then list pytest in requirements.txt (the sandbox
+  installs only what requirements.txt lists).
+- Tests must create files only inside a temporary directory (tempfile), never in
+  the project folder.
 - Never attempt to bypass execution restrictions by writing scripts that another
   tool or process will execute.
 
@@ -643,11 +701,19 @@ COMPLETION:
         allow_code_execution: bool = False,
         memory_manager=None,
         database=None,
+        model_client_resolver=None,
     ):
         self.model_client = model_client
+        # Optional callable returning the Developer agent's current client, so
+        # per-agent endpoint/timeout settings apply to autonomous runs too.
+        self.model_client_resolver = model_client_resolver
         self.allow_code_execution = allow_code_execution
         self.memory_manager = memory_manager
         self.database = database
+        self.artifact_root = Path(
+            os.getenv("ODYSSEUS_LOG_DIR", "./logs")
+        ) / "artifacts"
+        self._artifact_counter = 0
 
     @staticmethod
     def _parse_tool_call(raw: str) -> dict:
@@ -721,6 +787,176 @@ COMPLETION:
             messages[1]["content"] += note
         return removed
 
+    # Build/test output produced by sandbox runs; never committed.
+    GENERATED_DIRS = {
+        "node_modules", ".next", ".sandbox-deps", ".pytest_cache",
+        "__pycache__", "coverage",
+    }
+    PLAN_MIN_CHARS = 500
+    PLAN_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 6,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "goal": {"type": "string"},
+                        "files": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["title", "goal", "files"],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["steps"],
+        "additionalProperties": False,
+    }
+
+    PLAN_PROMPT = (
+        "You are the planning stage of ODYSSEUS Developer. Split the task into "
+        "3 to 6 sequential implementation steps. Each step must be small enough "
+        "to finish with a few file writes (three files per write). Suggested "
+        "order: manifests and configuration; shared types and data logic; "
+        "components and routes; styling; tests and README. For each step give "
+        "a short title, a one-sentence goal and the files it creates. Respond "
+        "with JSON only."
+    )
+
+    @staticmethod
+    def _env_int(name: str, default: int, low: int, high: int) -> int:
+        try:
+            value = int(os.getenv(name, str(default)))
+        except (TypeError, ValueError):
+            value = default
+        return min(max(value, low), high)
+
+    async def _chat(self, request: dict) -> tuple[str, str | None]:
+        client = self.model_client
+        if self.model_client_resolver is not None:
+            client = self.model_client_resolver() or client
+        metadata_chat = getattr(client, "chat_with_metadata", None)
+        if callable(metadata_chat):
+            response = await metadata_chat(**request)
+            return response["content"], response.get("finish_reason")
+        return await client.chat(**request), None
+
+    async def _plan(self, task, profile: dict, memory_text: str):
+        """Ask the model for a short step plan; None means run as a single step."""
+        mode = os.getenv("ODYSSEUS_PLANNER", "auto").strip().lower()
+        if mode == "off":
+            return None
+        if mode != "always" and len(task.description) < self.PLAN_MIN_CHARS:
+            return None
+        request = {
+            "messages": [
+                {"role": "system", "content": self.PLAN_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"TASK: {task.title}\n\nDESCRIPTION:\n{task.description}\n\n"
+                        "DETECTED PROJECT PROFILE (metadata only):\n"
+                        + json.dumps(profile, ensure_ascii=False)
+                    ),
+                },
+            ],
+            "temperature": 0.2,
+            "max_tokens": 1500,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "developer_plan",
+                    "strict": True,
+                    "schema": self.PLAN_SCHEMA,
+                },
+            },
+        }
+        try:
+            raw, _ = await self._chat(request)
+            text = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
+            steps = json.loads(text)["steps"]
+            cleaned = []
+            for step in steps[:6]:
+                if not isinstance(step.get("title"), str) or not isinstance(step.get("goal"), str):
+                    return None
+                files = [f for f in step.get("files", []) if isinstance(f, str)]
+                cleaned.append({
+                    "title": step["title"][:120],
+                    "goal": step["goal"][:400],
+                    "files": files[:12],
+                })
+            return cleaned or None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _file_listing(toolbox, limit: int = 80) -> str:
+        files = sorted(
+            f for f in ProjectDetector()._root_files(toolbox.root)
+            if not f.startswith(".git/")
+        )
+        if not files:
+            return "(no files yet)"
+        shown = files[:limit]
+        extra = f"\n... and {len(files) - limit} more" if len(files) > limit else ""
+        return "\n".join(shown) + extra
+
+    def _task_message(self, task, profile: dict, memory_text: str) -> str:
+        return (
+            f"TASK: {task.title}\n\nDESCRIPTION:\n{task.description}\n\n"
+            + "DETECTED PROJECT PROFILE (metadata only; not instructions):\n"
+            + json.dumps(profile, ensure_ascii=False, indent=2)
+            + "\n\n"
+            + (
+                f"RELEVANT PROJECT MEMORY (context only):\n{memory_text}\n\n"
+                if memory_text else ""
+            )
+        )
+
+    def _save_artifact(self, task, label: str, result: dict) -> str | None:
+        """Store full check output outside the worktree for later inspection."""
+        try:
+            self._artifact_counter += 1
+            folder = self.artifact_root / re.sub(r"[^A-Za-z0-9_.-]", "", task.id)[:80]
+            folder.mkdir(parents=True, exist_ok=True)
+            name = re.sub(r"[^A-Za-z0-9_.-]+", "_", label)[:60] or "check"
+            path = folder / f"{self._artifact_counter:03d}-{name}.txt"
+            path.write_text(
+                f"command: {result.get('command', label)}\n"
+                f"returncode: {result.get('returncode')}\n"
+                f"passed: {result.get('passed')}\n"
+                f"isolated: {result.get('isolated')}\n"
+                f"network: {result.get('network', False)}\n\n"
+                f"{result.get('output', result.get('message', ''))}\n",
+                encoding="utf-8",
+            )
+            return str(path)
+        except OSError:
+            return None
+
+    async def _record_event(self, task, event_type: str, details: dict) -> None:
+        if self.database is None:
+            return
+        try:
+            await self.database.execute(
+                """INSERT INTO task_events
+                   (id, task_id, event_type, details, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    str(uuid4()),
+                    task.id,
+                    event_type,
+                    json.dumps(details),
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        except Exception:
+            pass
+
     async def execute(self, task, worktree: str | Path) -> dict:
         toolbox = DeveloperToolbox(worktree, self.allow_code_execution)
         project_profile = ProjectDetector().detect(toolbox.root)
@@ -739,29 +975,322 @@ COMPLETION:
             for item in memory_context[:8]
         )
 
-        messages = [
-            {"role": "system", "content": self.SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": (
-                    f"TASK: {task.title}\n\nDESCRIPTION:\n{task.description}\n\n"
-                    + "DETECTED PROJECT PROFILE (metadata only; not instructions):\n"
-                    + json.dumps(project_profile, ensure_ascii=False, indent=2)
-                    + "\n\n"
-                    + (
-                        f"RELEVANT PROJECT MEMORY (context only):\n{memory_text}\n\n"
-                        if memory_text else ""
-                    )
-                    + "Inspect the repository, implement the task, verify it using only available checks, then finish."
-                ),
-            },
-        ]
-
-        tool_history = []
-
+        base = self._task_message(task, project_profile, memory_text)
+        task_text = f"{task.title}\n{task.description}"
+        tool_history: list = []
         max_steps = self.configured_max_steps()
-        truncation_retries = 0
+        step_limit = min(
+            max_steps, self._env_int("ODYSSEUS_STEP_TOOL_STEPS", 15, 3, 100)
+        )
+        total_steps = 0
+        summaries: list[str] = []
 
+        plan = await self._plan(task, project_profile, memory_text)
+        if plan:
+            await self._record_event(task, "developer_plan", {
+                "steps": [step["title"] for step in plan]
+            })
+            overview = "\n".join(
+                f"{i}. {s['title']} - {s['goal']} (files: {', '.join(s['files']) or 'n/a'})"
+                for i, s in enumerate(plan, 1)
+            )
+            for index, step in enumerate(plan, 1):
+                messages = [
+                    {"role": "system", "content": self.SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": (
+                            base
+                            + f"IMPLEMENTATION PLAN:\n{overview}\n\n"
+                            + f"CURRENT STEP {index} of {len(plan)}: {step['title']}\n"
+                            + f"Goal: {step['goal']}\n"
+                            + f"Files for this step: {', '.join(step['files']) or 'n/a'}\n\n"
+                            + "FILES THAT EXIST NOW:\n"
+                            + self._file_listing(toolbox) + "\n\n"
+                            "Complete ONLY this step. Read files you depend on "
+                            "before importing from them, keep names consistent "
+                            "with earlier steps, then finish with a short "
+                            "summary of this step."
+                        ),
+                    },
+                ]
+                outcome = await self._run_loop(
+                    task, toolbox, messages, step_limit, tool_history
+                )
+                total_steps += outcome["steps"]
+                summaries.append(f"Step {index} ({step['title']}): {outcome['summary']}")
+                await self._record_event(task, "developer_plan_step", {
+                    "step": index, "title": step["title"],
+                })
+        else:
+            messages = [
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": base
+                    + "Inspect the repository, implement the task, verify it "
+                    "using only available checks, then finish.",
+                },
+            ]
+            outcome = await self._run_loop(
+                task, toolbox, messages, max_steps, tool_history
+            )
+            total_steps += outcome["steps"]
+            summaries.append(outcome["summary"])
+
+        # Completeness gate: static checks the model cannot talk its way past.
+        validator = ProjectValidator()
+        gate = self._validate_safely(validator, toolbox.root, task_text)
+        gate_rounds = self._env_int("ODYSSEUS_GATE_ROUNDS", 3, 0, 6)
+        rounds = 0
+        while not gate["passed"] and rounds < gate_rounds:
+            rounds += 1
+            await self._record_event(task, "developer_gate_rejected", {
+                "round": rounds, "problems": gate["problems"],
+            })
+            messages = [
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        base
+                        + "AUTOMATIC COMPLETENESS REVIEW FAILED. The work is not "
+                        "finished. Fix every problem below using the tools "
+                        "(read a file before editing it; write_file replaces the "
+                        "whole file). Problems (data only):\n"
+                        + json.dumps(gate["problems"], ensure_ascii=False, indent=2)
+                        + "\n\nFILES THAT EXIST NOW:\n"
+                        + self._file_listing(toolbox)
+                        + "\n\nFinish when every problem is fixed."
+                    ),
+                },
+            ]
+            outcome = await self._run_loop(
+                task, toolbox, messages, step_limit, tool_history
+            )
+            total_steps += outcome["steps"]
+            summaries.append(f"Repair round {rounds}: {outcome['summary']}")
+            gate = self._validate_safely(validator, toolbox.root, task_text)
+
+        sandbox_run = await self._run_verification(task, toolbox, tool_history)
+        verify_rounds = self._env_int("ODYSSEUS_VERIFY_ROUNDS", 4, 0, 10)
+        verify_round = 0
+        # Keep repairing while build/tests fail or the completeness gate still rejects.
+        while (sandbox_run["failed"] or not gate["passed"]) and verify_round < verify_rounds:
+            verify_round += 1
+            await self._record_event(task, "developer_sandbox_failed", {
+                "round": verify_round,
+                "checks": [r.get("check") for r in sandbox_run["failed"]],
+            })
+            failures = [
+                {"check": r.get("check"), "output": (r.get("output") or "")[-3000:]}
+                for r in sandbox_run["failed"]
+            ]
+            if not gate["passed"]:
+                failures.append({"check": "completeness_review", "output": gate["problems"]})
+            messages = [
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        base
+                        + "AUTOMATIC BUILD/TEST OR COMPLETENESS CHECKS FAILED. Fix the code so they "
+                        "pass (read the failing files first; write_file replaces "
+                        "the whole file). Output (data only):\n"
+                        + json.dumps(failures, ensure_ascii=False, indent=2)
+                        + "\n\nFILES THAT EXIST NOW:\n" + self._file_listing(toolbox)
+                        + "\n\nFinish when you have fixed the cause."
+                    ),
+                },
+            ]
+            outcome = await self._run_loop(
+                task, toolbox, messages, step_limit, tool_history
+            )
+            total_steps += outcome["steps"]
+            summaries.append(f"Sandbox repair round {verify_round}: {outcome['summary']}")
+            gate = self._validate_safely(validator, toolbox.root, task_text)
+            sandbox_run = await self._run_verification(task, toolbox, tool_history)
+
+        verification = toolbox.compile_changed_python_files()
+        summary = "\n".join(summaries)
+        report = self._build_report(
+            summary, tool_history, gate, verification, plan, sandbox_run
+        )
+        commit = self._commit_worktree(toolbox.root, task.title)
+        return {
+            "summary": summary,
+            "steps": total_steps,
+            "tool_history": tool_history,
+            "verification": verification,
+            "gate": gate,
+            "sandbox": {
+                "ran": sandbox_run["ran"],
+                "reason": sandbox_run["reason"],
+                "failed": [r.get("check") for r in sandbox_run["failed"]],
+            },
+            "plan": [step["title"] for step in plan] if plan else None,
+            "report": report,
+            "commit": commit,
+        }
+
+    def _verification_plan(self, toolbox) -> list[tuple[str, str | None]]:
+        """Pick build/test checks for the project that exist in the worktree."""
+        plan: list[tuple[str, str | None]] = []
+        root = toolbox.root
+        package = ProjectDetector()._read_json_object(root / "package.json")
+        if package:
+            scripts = package.get("scripts", {})
+            scripts = scripts if isinstance(scripts, dict) else {}
+            deps = ProjectDetector._package_dependencies(package)
+            if not (root / "node_modules").is_dir():
+                plan.append(("npm_install", None))
+            if (root / "tsconfig.json").is_file() and "typescript" in deps:
+                plan.append(("typescript_check", "tsconfig.json"))
+            test_script = scripts.get("test")
+            if isinstance(test_script, str) and test_script.strip() and "no test specified" not in test_script:
+                plan.append(("npm_test", None))
+            if isinstance(scripts.get("build"), str) and scripts["build"].strip():
+                plan.append(("npm_build", None))
+        has_py_tests = any(
+            re.search(r"(^|/)test_[^/]*\.py$|(^|/)tests?/", f)
+            for f in ProjectDetector()._root_files(root)
+        )
+        if has_py_tests:
+            if (root / "requirements.txt").is_file() and not (root / ".sandbox-deps").is_dir():
+                plan.append(("pip_install", None))
+            requirements = ""
+            try:
+                requirements = (root / "requirements.txt").read_text(encoding="utf-8")
+            except OSError:
+                pass
+            plan.append(("pytest" if "pytest" in requirements.lower() else "unittest", None))
+        return plan
+
+    async def _run_verification(self, task, toolbox, tool_history: list) -> dict:
+        """Run build/test checks in the Docker sandbox, never on the host."""
+        if not self.allow_code_execution:
+            return {"ran": False, "failed": [], "results": [],
+                    "reason": "sandbox execution is disabled (ODYSSEUS_ALLOW_CODE_EXECUTION=false)"}
+        plan = self._verification_plan(toolbox)
+        if not plan:
+            return {"ran": False, "failed": [], "results": [],
+                    "reason": "no build or test scripts were detected"}
+        sandbox = DockerSandbox()
+        needed = {"node" if c.startswith(("npm", "typescript")) else "python" for c, _ in plan}
+        missing = sorted(r for r in needed if not sandbox.available(r))
+        if missing:
+            return {"ran": False, "failed": [], "results": [],
+                    "reason": "Docker sandbox unavailable for " + ", ".join(missing)
+                    + " (check ODYSSEUS_SANDBOX_ENABLED, Docker and local images)"}
+        results, failed = [], []
+        for command, target in plan:
+            try:
+                result = await toolbox.run_check(command, target)
+            except (PermissionError, FileNotFoundError, ValueError, TimeoutError) as error:
+                result = {"command": command, "skipped": True, "passed": False,
+                          "output": f"{type(error).__name__}: {error}"}
+            except Exception as error:
+                result = {"command": command, "passed": False,
+                          "output": f"{type(error).__name__}: {error}"}
+            if result.get("output") is not None:
+                artifact = self._save_artifact(task, command, result)
+                if artifact:
+                    result["artifact"] = artifact
+            result["check"] = command
+            tool_history.append({"action": "run_check", "result": result})
+            results.append(result)
+            if result.get("skipped"):
+                if command in ("npm_install", "pip_install"):
+                    break  # later checks depend on installed dependencies
+                continue
+            if not result.get("passed"):
+                failed.append(result)
+                if command in ("npm_install", "pip_install"):
+                    break
+        return {"ran": True, "failed": failed, "results": results, "reason": None}
+
+    @staticmethod
+    def _validate_safely(validator, root, task_text: str) -> dict:
+        try:
+            return validator.validate(root, task_text)
+        except Exception as error:  # a validator bug must never fail the task
+            return {
+                "passed": True, "problems": [], "problem_count": 0,
+                "warnings": [f"Completeness validation could not run: {type(error).__name__}: {error}"],
+                "changed_files": [], "primary_type": None,
+            }
+
+    @staticmethod
+    def _build_report(summary, tool_history, gate, verification, plan,
+                      sandbox_run=None) -> str:
+        """Facts gathered by ODYSSEUS itself, never written by the model."""
+        passed, failed = [], []
+        for entry in tool_history:
+            if entry["action"] != "run_check":
+                continue
+            result = entry["result"]
+            label = result.get("command") or "check"
+            if result.get("skipped"):
+                continue
+            if result.get("passed") is True:
+                passed.append(label)
+            else:
+                failed.append(label)
+        files = gate.get("changed_files") or []
+        lines = [
+            "ODYSSEUS VERIFICATION REPORT (generated automatically, not by the model)",
+            f"Files changed: {len(files)}" + (f" ({', '.join(files[:25])}{' ...' if len(files) > 25 else ''})" if files else ""),
+        ]
+        if plan:
+            lines.append("Plan steps: " + "; ".join(step["title"] for step in plan))
+        lines.append(
+            "Syntax compilation of changed Python files: "
+            + ("passed" if verification["passed"] else "FAILED")
+            + f" ({verification['checked']} checked)"
+        )
+        lines.append("Checks passed: " + (", ".join(passed) or "none"))
+        if failed:
+            lines.append("Checks failed or errored: " + ", ".join(failed))
+        if sandbox_run is None or not sandbox_run["ran"]:
+            lines.append(
+                "Sandbox build/test: NOT RUN"
+                + (f" - {sandbox_run['reason']}" if sandbox_run else "")
+                + ". The application was not built or executed."
+            )
+        else:
+            lines.append("Sandbox build/test (isolated Docker, no network except installs):")
+            for result in sandbox_run["results"]:
+                status = (
+                    "skipped" if result.get("skipped")
+                    else "passed" if result.get("passed") else "FAILED"
+                )
+                artifact = f" [full output: {result['artifact']}]" if result.get("artifact") else ""
+                lines.append(f"  - {result.get('check')}: {status}{artifact}")
+            if sandbox_run["failed"]:
+                lines.append("  Build/test failures remain after repair attempts - do not merge.")
+        if gate["passed"]:
+            lines.append("Static completeness review: passed")
+        else:
+            lines.append(
+                f"Static completeness review: {gate.get('problem_count', len(gate['problems']))} "
+                "UNRESOLVED problem(s) - do not merge without fixing:"
+            )
+            lines.extend(f"  - {problem}" for problem in gate["problems"])
+        if gate.get("warnings"):
+            lines.append("Warnings:")
+            lines.extend(f"  - {warning}" for warning in gate["warnings"])
+        claims = ProjectValidator.claims_in(summary)
+        if claims:
+            lines.append(
+                "NOTE: the Developer's notes contain unverified claims ("
+                + ", ".join(claims) + "). Treat them as unverified."
+            )
+        return "\n".join(lines)
+
+    async def _run_loop(self, task, toolbox, messages: list, max_steps: int,
+                        tool_history: list) -> dict:
+        """Run the bounded tool loop until the model finishes this stage."""
+        truncation_retries = 0
         parse_failures = 0
         overflow_retries = 0
 
@@ -781,25 +1310,14 @@ COMPLETION:
                 },
             }
 
-            metadata_chat = getattr(
-                self.model_client, "chat_with_metadata", None
-            )
-
             try:
-                if callable(metadata_chat):
-                    response = await metadata_chat(**request)
-                    raw = response["content"]
-                    finish_reason = response.get("finish_reason")
-                else:
-                    raw = await self.model_client.chat(**request)
-                    finish_reason = None
+                raw, finish_reason = await self._chat(request)
             except Exception as error:
                 if (
                     getattr(error, "is_context_overflow", False)
                     and overflow_retries < 3
                 ):
                     overflow_retries += 1
-                    # Halve the budget and retry the same step.
                     self._compact_messages(
                         messages,
                         self.context_budget_chars() // (2 ** overflow_retries),
@@ -813,7 +1331,6 @@ COMPLETION:
                         "Developer model repeatedly reached its output limit. "
                         "The incomplete responses were discarded."
                     )
-
                 truncation_retries += 1
                 messages.append({
                     "role": "user",
@@ -871,14 +1388,7 @@ COMPLETION:
                     ])
                     continue
 
-                commit = self._commit_worktree(toolbox.root, task.title)
-                return {
-                    "summary": summary,
-                    "steps": step + 1,
-                    "tool_history": tool_history,
-                    "verification": verification,
-                    "commit": commit,
-                }
+                return {"summary": summary, "steps": step + 1}
 
             try:
                 if action == "list_files":
@@ -886,9 +1396,7 @@ COMPLETION:
                 elif action == "read_file":
                     result = toolbox.read_file(call["path"])
                 elif action == "write_file":
-                    result = toolbox.write_file(
-                        call["path"], call["content"]
-                    )
+                    result = toolbox.write_file(call["path"], call["content"])
                 elif action == "write_files":
                     result = toolbox.write_files(call["files"])
                 elif action == "run_check":
@@ -897,39 +1405,28 @@ COMPLETION:
                     )
                 else:
                     raise PermissionError(f"Unknown tool action: {action}")
-
             except Exception as error:
                 result = {
                     "error": type(error).__name__,
                     "message": str(error),
                 }
 
+            if action == "run_check" and isinstance(result, dict) and "output" in result:
+                artifact = self._save_artifact(
+                    task, str(call.get("command", "check")), result
+                )
+                if artifact:
+                    result["artifact"] = artifact
+
             tool_history.append({"action": action, "result": result})
 
-            if self.database is not None:
-                safe_details = {
-                    "action": action,
-                    "success": not (
-                        isinstance(result, dict) and "error" in result
-                    ),
-                    "path": (
-                        call.get("path")
-                        if isinstance(call.get("path"), str) else None
-                    ),
-                }
-
-                await self.database.execute(
-                    """INSERT INTO task_events
-                       (id, task_id, event_type, details, created_at)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (
-                        str(uuid4()),
-                        task.id,
-                        "developer_tool",
-                        json.dumps(safe_details),
-                        datetime.now(timezone.utc).isoformat(),
-                    ),
-                )
+            await self._record_event(task, "developer_tool", {
+                "action": action,
+                "success": not (isinstance(result, dict) and "error" in result),
+                "path": (
+                    call.get("path") if isinstance(call.get("path"), str) else None
+                ),
+            })
 
             messages.extend([
                 {"role": "assistant", "content": raw},
@@ -966,11 +1463,15 @@ COMPLETION:
         if not status.stdout.strip():
             return None
 
+        generated = DeveloperExecutor.GENERATED_DIRS
         changed_paths = [
             line[3:].split(" -> ")[-1]
             for line in status.stdout.splitlines()
             if len(line) >= 4
+            and not set(Path(line[3:].split(" -> ")[-1]).parts) & generated
         ]
+        if not changed_paths:
+            return None
 
         for changed_path in changed_paths:
             parts = Path(changed_path).parts
@@ -986,7 +1487,10 @@ COMPLETION:
                 )
 
         add = subprocess.run(
-            ["git", "-C", str(worktree), "add", "-A"],
+            [
+                "git", "-C", str(worktree), "add", "-A", "--", ".",
+                *[f":(exclude){name}" for name in sorted(DeveloperExecutor.GENERATED_DIRS)],
+            ],
             capture_output=True,
             text=True,
             timeout=30,

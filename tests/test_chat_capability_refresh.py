@@ -56,7 +56,7 @@ class TestChatCapabilityRefresh(unittest.TestCase):
             for item in self.jarvis.catalogue["capabilities"]
         }
         self.assertEqual(statuses["plugins"], "planned")
-        self.assertEqual(statuses["web_research"], "unavailable")
+        self.assertEqual(statuses["web_research"], "partial")
 
 
 if __name__ == "__main__":

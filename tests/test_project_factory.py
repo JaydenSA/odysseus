@@ -21,7 +21,7 @@ class TestProjectFactory(unittest.TestCase):
     def test_lists_supported_templates(self):
         templates = self.factory.list_templates()
         ids = {item["id"] for item in templates}
-        self.assertEqual(ids, {"empty", "python-cli", "fastapi", "static-web", "node-cli", "dotnet-console", "dotnet-webapi", "python-library", "react-vite", "nextjs", "expo-mobile", "godot-game", "go-cli"})
+        self.assertEqual(ids, {"empty", "python-cli", "fastapi", "static-web", "node-cli", "dotnet-console", "dotnet-webapi", "python-library", "react-vite", "nextjs", "nextjs-tailwind", "expo-mobile", "godot-game", "go-cli"})
 
     def test_creates_python_cli_starter(self):
         result = self.factory.create_project("sample-cli", "python-cli")
@@ -33,7 +33,7 @@ class TestProjectFactory(unittest.TestCase):
         self.assertEqual(metadata["template"], "python-cli")
 
     def test_creates_each_template_without_executing_it(self):
-        for template in ("fastapi", "static-web", "node-cli", "dotnet-console", "empty", "dotnet-webapi", "python-library", "react-vite", "nextjs", "expo-mobile", "godot-game", "go-cli"):
+        for template in ("fastapi", "static-web", "node-cli", "dotnet-console", "empty", "dotnet-webapi", "python-library", "react-vite", "nextjs", "nextjs-tailwind", "expo-mobile", "godot-game", "go-cli"):
             with self.subTest(template=template):
                 name = template.replace("-", "_")
                 result = self.factory.create_project(name, template)
@@ -77,6 +77,21 @@ class TestProjectFactory(unittest.TestCase):
         files = {p.relative_to(result["path"]).as_posix() for p in Path(result["path"]).rglob("*") if p.is_file()}
         self.assertNotIn(".env", files)
         self.assertNotIn(".env.local", files)
+
+
+
+class TestNextTailwindTemplate(unittest.TestCase):
+    def test_wires_tailwind_v4_through_postcss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            factory = ProjectFactory(WorkspaceManager(Path(tmp) / "projects"))
+            root = Path(factory.create_project("web_app", "nextjs-tailwind")["path"])
+            package = json.loads((root / "package.json").read_text())
+            self.assertIn("tailwindcss", package["devDependencies"])
+            self.assertIn("@tailwindcss/postcss", package["devDependencies"])
+            self.assertEqual(package["scripts"]["build"], "next build")
+            self.assertIn("@tailwindcss/postcss", (root / "postcss.config.mjs").read_text())
+            self.assertIn("@import 'tailwindcss'", (root / "app/globals.css").read_text())
+            self.assertIn("import './globals.css'", (root / "app/layout.tsx").read_text())
 
 
 if __name__ == "__main__":

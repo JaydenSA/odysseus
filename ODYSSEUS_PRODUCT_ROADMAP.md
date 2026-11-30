@@ -79,7 +79,9 @@ The product must report capabilities honestly. The canonical machine-readable ca
 7. **Advanced orchestration:** Jarvis delegation planner, QA feedback loops, multi-project work queues and automation-assisted project maintenance.
 
 ## Current snapshot caveats
-This snapshot does not yet implement the automation scheduler, plugin runtime/OAuth, per-agent model routing, context-window mutation, Git initialization for newly generated projects, automatic Developer provisioning, or a sandbox for arbitrary project tests. The project factory provides starter scaffolds only and does not install dependencies or execute generated code. The dashboard marks these as planned rather than presenting mock controls as operational.
+Implemented since the original snapshot: the automation scheduler, per-agent model settings (API and dashboard form), server-reported context window, the Docker execution sandbox with an automatic build/test/repair loop, a shared admin token, and Developer repository registration for project workspaces (Git initialisation with an initial commit plus a stored allowlist).
+
+Still not implemented: plugin runtime/OAuth connectors, a secret vault, individual user accounts, true token streaming, push alerts, Obsidian sync, dynamic delegation, scheduled backups and context-window mutation (the window is set on llama-server). The project factory does not install dependencies or execute generated code. `app/core/capabilities.py` is the authoritative status list; the dashboard marks unfinished areas as planned rather than presenting mock controls.
 
 ## Capability-awareness milestone update
 
@@ -87,10 +89,11 @@ The capability catalogue is now runtime-aware and covers the existing product
 surface as well as planned and unavailable features. It is exposed through
 `GET /api/capabilities`, consumed by the dashboard, and refreshed in Jarvis's
 system context before each dashboard chat request. Runtime facts are limited
-to non-secret information. The catalogue explicitly warns that code execution
-is not isolated, dashboard authentication is absent, Discord connection state
-cannot be inferred from a configured token, and live web research is
-unavailable.
+to non-secret information. At the time of that milestone the catalogue warned that code execution
+was not isolated and dashboard authentication was absent (both since
+implemented, see the caveats above); Discord connection state
+cannot be inferred from a configured token, and live web research was
+unavailable (now `partial`: an API endpoint exists, agents cannot call it).
 
 This is a capability-reporting improvement, not implementation of the
 features marked `planned` or `unavailable`.

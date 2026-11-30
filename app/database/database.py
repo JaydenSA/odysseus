@@ -1,12 +1,14 @@
+import os
 
 import aiosqlite
 from pathlib import Path
 from datetime import datetime, timezone
 
 
-DATABASE_PATH = (
-    Path(__file__).resolve().parents[2] / "odysseus.db"
-)
+DATABASE_PATH = Path(
+    os.getenv("ODYSSEUS_DATABASE_PATH", "").strip()
+    or Path(__file__).resolve().parents[2] / "odysseus.db"
+).expanduser()
 
 
 class Database:
